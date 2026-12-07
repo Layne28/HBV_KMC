@@ -7,3 +7,5 @@ results_farri_KMC/*
 */seed_value.txt
 *.jpeg
 lbf/MSM_KMC*
+bin/hbv_kmc
+*__pycache__*
