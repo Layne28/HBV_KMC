@@ -381,7 +381,7 @@ void Observer::dump_lammps_traj_dimers(System &g, int time0)
 	//fprintf(f,"\n%d bonds",g.Nhe/2+g.Nsurf);
 	fprintf(f, "\n");
 	fprintf(f, "\n10 atom types");
-	fprintf(f, "\n4 bond types");
+	fprintf(f, "\n8 bond types");
 	fprintf(f, "\n");
 	fprintf(f, "\n%8.3f %8.3f xlo xhi", -box, box);
 	fprintf(f, "\n%8.3f %8.3f ylo yhi", -box, box);
@@ -529,6 +529,7 @@ void Observer::dump_lammps_traj_dimers(System &g, int time0)
 	{
 		// 1 A 2 B 3 C 4 D
 		int btype = it->type + 1;
+		if (it->holo) btype += 4;
 		//vin and the middle
 		int index = distance(g.he.begin(), it);
 		fprintf(f, "\n%d %d %d %d", index + 1, btype, index + 1, g.Nhe + index + 1);

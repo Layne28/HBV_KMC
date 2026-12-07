@@ -51,6 +51,7 @@ public:
     int allow_interior_moves = 0; //Enable attempt_remove/add_interior_dimer in sweep(): remove a dimer from between two complete faces (e.g. from a closed shell) and its reverse. Off by default so existing configs are unaffected.
     int allow_merge_moves = 0; //Enable attempt_remove_merge_dimer in sweep(): remove a dimer separating a hole from another hole or from a face, merging them. Removal only (no reverse move), so only meaningful with allow_addition_moves = 0. Off by default.
     int allow_release_moves = 0; //Enable attempt_release_fragment in sweep(): a piece attached to the rest by a single vertex leaves in one step, costing only the contacts broken at that vertex minus the strain released. Removal only (no reverse move), so only meaningful with allow_addition_moves = 0. Off by default.
+    int allow_chain_moves = 0; //Enable attempt_remove_chain in sweep(): a chain of dimers that are in no triangle, joined end to end through vertices holding only those two dimers, leaves in one step (a closed loop when it is the whole structure, only with allow_trimer_moves). Removal only. Off by default.
     int allow_split_moves = 0; //Enable attempt_split_vertex in sweep(): split a vertex where its dimers meet without a contact, or across one contact outside a complete triangle. No paired reverse move. Off by default.
     int allow_addition_moves = 1; //Allow addition of monomers/dimers
 
@@ -64,11 +65,20 @@ public:
     int drugremoved = 0;
     int typechanged = 0;
     int apoholochanged = 0;
+    // apo/holo switch statistics from attempt_switch_apo_holo, cumulative over the run:
+    // [0 = AB dimer (types 1/2), 1 = CD dimer (types 0/3)]
+    // [0 = apo -> holo, 1 = holo -> apo]
+    // [number of distinct dimers it has a contact with, 0-4]
+    // [how many of those are holo, 0-4]
+    long long switch_attempts[2][2][5][5] = {};
+    long long switch_accepts[2][2][5][5] = {};
     int interiorremoved = 0;
     int interioradded = 0;
     int holemerged = 0;
     int fragmentreleased = 0;
     int fragmentdimers = 0;
+    int chainremoved = 0;
+    int chaindimers = 0;
     int vertexsplit = 0;
     int fusion = 0;
     int fission = 0;
@@ -129,11 +139,19 @@ public:
     int attempt_change_edge_type(System &g, int heid0);
     int attempt_change_edge_type_tri(System &g, int heid0);
     int attempt_switch_apo_holo(System &g, int heid0);
+    void contact_partners(System &g, int heindex, int &npartners, int &nholo);
+    void dump_switch_stats(System &g, FILE *f, int sweep);
     double propose_new_edge_states(System &g, const std::vector<int> &heids, double &proposal_factor);
     double conf_free_energy(System &g, const std::vector<int> &heids);
     double holo_free_energy(System &g, int heindex);
     double intradimer_free_energy(System &g, int heindex);
     double local_elastic_energy(System &g, const std::vector<int> &heids);
+    void local_elastic_terms(System &g, const std::vector<int> &heids, double t[3]);
+    void log_removal(System &g, const char *move, const std::vector<int> &heids, const double before[3],
+                     const double after[3], double gbb, double dg_conf, double df);
+    int log_removals = 0; // 1: write prod/removals.dat, one line per accepted interior / merge / fragment removal
+    FILE *removal_log = nullptr;
+    int log_sweep = 0; // current sweep, set by LabBench for the log
     bool interior_dimer_closed_ok(System &g, int heid0);
     int attempt_remove_interior_dimer(System &g);
     int attempt_add_interior_dimer(System &g);
@@ -145,6 +163,8 @@ public:
     std::vector<int> he_cycle(System &g, int heid);
     int attempt_remove_merge_dimer(System &g);
     int attempt_release_fragment(System &g);
+    bool in_triangle(System &g, int heid);
+    int attempt_remove_chain(System &g);
     bool group_prepare(System &g, const std::set<int> &F, GroupRemoval &gr);
     void group_break_contacts(System &g, const GroupRemoval &gr, bool do_break);
     void group_commit(System &g, const std::set<int> &F, const GroupRemoval &gr);

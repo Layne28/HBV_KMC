@@ -20,7 +20,7 @@ if [ "$#" -lt 1 ]; then
   echo "Usage: $0 <base input file> [nseeds (default 10, at most the lines in seeds.txt)]"
   exit 1
 fi
-base_input=$1
+base_input=$(realpath -- "$1")
 nseeds=${2:-10}
 if [ "$nseeds" -gt "$(wc -l < seeds.txt)" ]; then
   echo "Error: seeds.txt has only $(wc -l < seeds.txt) seeds"
@@ -34,17 +34,36 @@ base_name="${base_name%_gox=*}"   # an input already named for one value is trea
 scratch_dir="$SCRATCH/capsid-assembly/HBV_KMC/"
 scratch_subdir="${scratch_dir}${base_name}_dG_sweep_scratch/"
 
-# Copy the executable, seeds and scripts to SCRATCH
+# Starting structure. If initial_config names a file, it has to exist here so it
+# can be copied next to the jobs: hbv_kmc does not stop when the file is
+# missing, it prints a warning and simulates a single triangle instead.
+init=$(grep "^initial_config:" "$base_input" | tail -1 | sed 's/^initial_config:[[:space:]]*//;s/[[:space:]]*$//')
+if [[ "$init" == *.dat ]]; then
+  if [ ! -f "$init" ] && [ -f "$(basename -- "$init")" ]; then
+    echo "initial_config $init not found; using $(pwd)/$(basename -- "$init")"
+    init=$(basename -- "$init")
+  fi
+  if [ ! -f "$init" ]; then
+    echo "Error: initial_config file $init (from $base_input) not found."
+    echo "Give a path that exists on this machine (relative to $(pwd) or absolute)."
+    exit 1
+  fi
+  init_file=$(basename -- "$init")
+fi
+
+# Copy the executable, seeds, scripts and starting structure to SCRATCH
 mkdir -p "${scratch_subdir}scripts/submit_scripts"
 cp -r scripts/* ${scratch_subdir}scripts/
 cp bin/hbv_kmc seeds.txt ${scratch_subdir}
+[ -n "$init_file" ] && cp "$init" "${scratch_subdir}${init_file}"
 cd ${scratch_subdir}
 
 for dG in ${dGs[@]}; do
   name="${base_name}_gox=${dG}"
   infile="${name}.in"
-  cp "${OLDPWD}/${base_input}" ${infile}
+  cp "${base_input}" ${infile}
   sed -i "s|^output_dir:.*|output_dir: ${scratch_dir}${name}/|" ${infile}
+  [ -n "$init_file" ] && sed -i "s|^initial_config:.*|initial_config: ${scratch_subdir}${init_file}|" ${infile}
   if grep -q "^dG_apoholo:" ${infile}; then
     sed -i "s|^dG_apoholo:.*|dG_apoholo: ${dG}|" ${infile}
   else

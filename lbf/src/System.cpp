@@ -3170,10 +3170,15 @@ void System::update_excluder_top_vertex(int vindex0)
 
 int System::check_inside_overlap(int heid0)
 {
-	if (Nhe <= 180)
-		return 1;
 	int heindex0 = heidtoindex[heid0];
 	int opindex = heidtoindex[he[heindex0].opid];
+	// No face behind this boundary edge: the dimer has a hole on both sides
+	// (attempt_remove_merge_dimer can leave such dimers). The addition moves
+	// place the new subunit relative to that face, so nothing can be added here.
+	if (he[opindex].nextid == -1)
+		return -1;
+	if (Nhe <= 180)
+		return 1;
 	int vi1 = he[opindex].vin;
 	int vi2 = he[opindex].vout;
 	int nextopid = he[opindex].nextid;
@@ -3227,9 +3232,7 @@ int System::check_inside_overlap(int heid0)
 					tempnextid = he[heidtoindex[it->opid]].nextid;
 				}
 				if (tempnextid == -1)
-				{
-					cout << " wrong System! inside overlap" << endl;
-				}
+					continue; // dimer with a hole on both sides: no face to test, its edge was tested above
 				if (tri_tri_overlap_test_3d(v[vidtoindex[vi1]].co, v[vidtoindex[vi2]].co, v[vidtoindex[vi3]].co,
 											it->hecent, he[heidtoindex[tempnextid]].hecent, xyz0) > 0)
 				{

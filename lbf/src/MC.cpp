@@ -26,6 +26,10 @@ MC::MC(System &g, ParamDict &theParams, gsl_rng *&the_rg)
         std::cout << "WARNING: allow_merge_moves has no reverse addition move, so with allow_addition_moves = 1 the dynamics do not satisfy detailed balance" << std::endl;
     if(theParams.is_key("allow_release_moves")) allow_release_moves = std::stoi(theParams.get_value("allow_release_moves"));
     if(theParams.is_key("allow_split_moves")) allow_split_moves = std::stoi(theParams.get_value("allow_split_moves"));
+    if(theParams.is_key("allow_chain_moves")) allow_chain_moves = std::stoi(theParams.get_value("allow_chain_moves"));
+    if(theParams.is_key("log_removals")) log_removals = std::stoi(theParams.get_value("log_removals"));
+    if (allow_chain_moves && allow_addition_moves == 1)
+        std::cout << "WARNING: allow_chain_moves has no reverse addition move, so with allow_addition_moves = 1 the dynamics do not satisfy detailed balance" << std::endl;
     if (allow_release_moves && allow_addition_moves == 1)
         std::cout << "WARNING: allow_release_moves has no reverse addition move, so with allow_addition_moves = 1 the dynamics do not satisfy detailed balance" << std::endl;
 
@@ -439,6 +443,27 @@ void MC::sweep(System &g)
         {
             if (attempt_split_vertex(g) > 0)
                 vertexsplit++;
+            g.update_boundary();
+        }
+    }
+
+    /*** Chain removal: dimers that are in no triangle, joined end to end
+     * through vertices that hold only those two dimers, leave together (see
+     * attempt_remove_chain). Removal only. Attempted with probability ks0 per
+     * such dimer. ***/
+    if (allow_chain_moves && g.Nhe > 0)
+    {
+        int nfree = 0;
+        for (vector<HE>::iterator it = g.he.begin(); it != g.he.end(); ++it)
+            if (it->id < it->opid && !in_triangle(g, it->id) && !in_triangle(g, it->opid))
+                nfree++;
+        if (nfree > 0 && gsl_rng_uniform(rg) < ks0 * nfree)
+        {
+            g.update_boundary();
+            if (attempt_remove_chain(g) > 0)
+                chainremoved++;
+            if (g.Nhe == 0)
+                return; // the whole structure left (only with allow_trimer_moves)
             g.update_boundary();
         }
     }
@@ -4596,6 +4621,12 @@ int MC::attempt_switch_apo_holo(System &g, int heid0)
     bool oldholo = g.he[heindex0].holo;
     bool newholo = !oldholo;
 
+    int type0 = g.he[heindex0].type;
+    int cls = (type0 == 0 || type0 == 3) ? 1 : 0;
+    int npartners, nholo;
+    contact_partners(g, heindex0, npartners, nholo);
+    switch_attempts[cls][oldholo ? 1 : 0][npartners][nholo]++;
+
     double dgholo = holo_free_energy(g, heindex0);
 
     double mu_old = oldholo ? -dgholo : 0.0;
@@ -4610,6 +4641,7 @@ int MC::attempt_switch_apo_holo(System &g, int heid0)
     double crit = exp(-de / g.T);
     if (gsl_rng_uniform(rg) < crit)
     {
+        switch_accepts[cls][oldholo ? 1 : 0][npartners][nholo]++;
         return (int)newholo;
     }
     else
@@ -4618,6 +4650,57 @@ int MC::attempt_switch_apo_holo(System &g, int heid0)
         g.he[heopindex0].holo = oldholo;
         return -1;
     }
+}
+
+/* The distinct dimers that the dimer of halfedge heindex has a contact with
+ * (nextid/previd of either of its halfedges; at most 4), and how many of them
+ * are holo. Used for the switch statistics. */
+void MC::contact_partners(System &g, int heindex, int &npartners, int &nholo)
+{
+    int opindex = g.heidtoindex[g.he[heindex].opid];
+    int self = std::min(g.he[heindex].id, g.he[heindex].opid);
+    int ids[4] = {g.he[heindex].nextid, g.he[heindex].previd, g.he[opindex].nextid, g.he[opindex].previd};
+    std::set<int> partners; // each dimer labelled by its lower halfedge id
+    for (int id : ids)
+    {
+        if (id == -1)
+            continue;
+        int d = std::min(id, g.he[g.heidtoindex[id]].opid);
+        if (d != self)
+            partners.insert(d);
+    }
+    npartners = partners.size();
+    nholo = 0;
+    for (int d : partners)
+        if (g.he[g.heidtoindex[d]].holo)
+            nholo++;
+}
+
+/* One line of apoholo_switch.dat: the sweep, the current number of AB and CD
+ * dimers and how many are holo, then the cumulative switch attempts and
+ * acceptances (switch_attempts / switch_accepts, flattened in the order of the
+ * header written by LabBench::run). */
+void MC::dump_switch_stats(System &g, FILE *f, int sweep)
+{
+    int nab = 0, nab_holo = 0, ncd = 0, ncd_holo = 0;
+    for (vector<HE>::iterator it = g.he.begin(); it != g.he.end(); ++it)
+    {
+        if (it->id > it->opid)
+            continue; // one halfedge per dimer
+        bool cd = (it->type == 0 || it->type == 3);
+        (cd ? ncd : nab)++;
+        if (it->holo)
+            (cd ? ncd_holo : nab_holo)++;
+    }
+    fprintf(f, "%d,%d,%d,%d,%d", sweep, nab, nab_holo, ncd, ncd_holo);
+    for (int which = 0; which < 2; which++)
+        for (int c = 0; c < 2; c++)
+            for (int d = 0; d < 2; d++)
+                for (int n = 0; n < 5; n++)
+                    for (int k = 0; k <= n; k++)
+                        fprintf(f, ",%lld", which == 0 ? switch_attempts[c][d][n][k] : switch_accepts[c][d][n][k]);
+    fprintf(f, "\n");
+    fflush(f);
 }
 
 /* Apo/holo state of dimers added by the add moves. Each new edge (given by one
@@ -6035,6 +6118,47 @@ double MC::local_elastic_energy(System &g, const std::vector<int> &heids)
     return e;
 }
 
+/* local_elastic_energy split into its three terms: t[0] bond stretch,
+ * t[1] binding angle (dimer_bend_energy), t[2] dihedral (bend_energy). */
+void MC::local_elastic_terms(System &g, const std::vector<int> &heids, double t[3])
+{
+    t[0] = t[1] = t[2] = 0;
+    for (int heid : heids)
+    {
+        int heindex = g.heidtoindex[heid];
+        if (heindex < 0)
+            continue;
+        t[0] += 0.5 * g.stretch_energy(heindex);
+        t[1] += g.dimer_bend_energy(heindex);
+        t[2] += 0.5 * g.bend_energy(heindex);
+    }
+}
+
+/* One line of removals.dat for an accepted removal of the dimers in heids
+ * (halfedge ids; each dimer counted once), called before they are deleted.
+ * dE_* = after - before for each elastic term, as used in the move's df. */
+void MC::log_removal(System &g, const char *move, const std::vector<int> &heids, const double before[3],
+                     const double after[3], double gbb, double dg_conf, double df)
+{
+    if (removal_log == nullptr)
+        return;
+    int n = 0, nholo = 0;
+    for (int heid : heids)
+    {
+        int heindex = g.heidtoindex[heid];
+        if (heid > g.he[heindex].opid && std::find(heids.begin(), heids.end(), g.he[heindex].opid) != heids.end())
+            continue; // the other half of a dimer already counted
+        n++;
+        if (g.he[heindex].holo)
+            nholo++;
+    }
+    double de = (after[0] - before[0]) + (after[1] - before[1]) + (after[2] - before[2]);
+    double mu = df - (de - gbb - dg_conf); // the move's chemical potential term (0 for fragments)
+    fprintf(removal_log, "%d,%s,%d,%d,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%d\n", log_sweep, move, n, nholo,
+            after[0] - before[0], after[1] - before[1], after[2] - before[2], gbb, dg_conf, mu, df, g.Nhe / 2 - n);
+    fflush(removal_log);
+}
+
 /* Closed-state eligibility of edge heid0 (symmetric in heid0 / its opposite). */
 bool MC::interior_dimer_closed_ok(System &g, int heid0)
 {
@@ -6091,6 +6215,9 @@ int MC::attempt_remove_interior_dimer(System &g)
     all.push_back(opid);
 
     double e_before = local_elastic_energy(g, all);
+    double tb[3], ta[3];
+    if (removal_log)
+        local_elastic_terms(g, all, tb);
     int etype = g.he[eindex].type, optype = g.he[opindex].type;
     double gbb = g.find_dg(g.he[p1index].type, etype, g.he[eindex].din) + g.find_dg(etype, g.he[n1index].type, g.he[n1index].din);
     gbb += g.find_dg(g.he[p2index].type, optype, g.he[opindex].din) + g.find_dg(optype, g.he[n2index].type, g.he[n2index].din);
@@ -6102,6 +6229,8 @@ int MC::attempt_remove_interior_dimer(System &g)
     g.he[n2index].previd = -1;
     g.he[p2index].nextid = -1;
     double e_after = local_elastic_energy(g, ring);
+    if (removal_log)
+        local_elastic_terms(g, ring, ta);
 
     double df = (e_after - e_before) - gbb + g.mu[etype] - dg_conf;
     double nsurf_open = g.boundary.size() + 4; // the 4 loop edges become boundary
@@ -6119,6 +6248,8 @@ int MC::attempt_remove_interior_dimer(System &g)
         g.he[p2index].nextid = opid;
         return -1;
     }
+    if (removal_log)
+        log_removal(g, "interior", {heid0, opid}, tb, ta, gbb, dg_conf, df);
 
     int bi = fresh_boundary_index(g);
     g.he[eindex].nextid = -1;
@@ -6468,6 +6599,9 @@ int MC::attempt_remove_merge_dimer(System &g)
     all.push_back(opid);
 
     double e_before = local_elastic_energy(g, all);
+    double tb[3], ta[3];
+    if (removal_log)
+        local_elastic_terms(g, all, tb);
     int etype = g.he[eindex].type, optype = g.he[opindex].type;
     double gbb = 0;
     if (c_Pe)
@@ -6490,6 +6624,8 @@ int MC::attempt_remove_merge_dimer(System &g)
     if (c_opS)
         g.he[Sindex].previd = -1;
     double e_after = local_elastic_energy(g, ring);
+    if (removal_log)
+        local_elastic_terms(g, ring, ta);
 
     double df = (e_after - e_before) - gbb + g.mu[etype] - dg_conf;
     double crit = exp(-df / g.T);
@@ -6505,6 +6641,8 @@ int MC::attempt_remove_merge_dimer(System &g)
             g.he[Sindex].previd = opid;
         return -1;
     }
+    if (removal_log)
+        log_removal(g, "merge", {heid0, opid}, tb, ta, gbb, dg_conf, df);
 
     // the merged loop keeps e's boundary index
     int bi = g.he[eindex].boundary_index;
@@ -6847,8 +6985,13 @@ int MC::attempt_release_fragment(System &g)
     std::vector<int> all = gr.ring;
     all.insert(all.end(), F.begin(), F.end());
     double e_before = local_elastic_energy(g, all);
+    double tb[3], ta[3];
+    if (removal_log)
+        local_elastic_terms(g, all, tb);
     group_break_contacts(g, gr, true); // the piece is excluded from the after-sum
     double e_after = local_elastic_energy(g, gr.ring);
+    if (removal_log)
+        local_elastic_terms(g, gr.ring, ta);
 
     double df = (e_after - e_before) - gr.gbb;
     double crit = exp(-df / g.T);
@@ -6857,8 +7000,190 @@ int MC::attempt_release_fragment(System &g)
         group_break_contacts(g, gr, false);
         return -1;
     }
+    if (removal_log)
+        log_removal(g, "fragment", std::vector<int>(F.begin(), F.end()), tb, ta, gr.gbb, 0.0, df);
     group_commit(g, F, gr);
     fragmentdimers += (int)F.size() / 2;
+    return 1;
+}
+
+/***** Chain removal ***************************************************/
+/* True if halfedge heid is one side of a complete triangle. */
+bool MC::in_triangle(System &g, int heid)
+{
+    int n1 = g.he[g.heidtoindex[heid]].nextid;
+    if (n1 == -1)
+        return false;
+    int n2 = g.he[g.heidtoindex[n1]].nextid;
+    return n2 != -1 && g.he[g.heidtoindex[n2]].nextid == heid;
+}
+
+/* Remove a chain of dimers that are in no triangle (no complete face on
+ * either side). Merge and interior removals can leave such dimers, joined end
+ * to end into paths and closed loops; none of the single-dimer removal moves
+ * apply to them, and removing any one of them would leave a vertex with a
+ * single dimer, which no move may do (creates_dangling_dimer).
+ *
+ * Proposal: a dimer d in no triangle, picked uniformly. The chain is d plus
+ * the dimers reached from its ends through vertices that hold exactly two
+ * dimers (the other dimer at such a vertex is then in no triangle either).
+ * It stops at vertices holding 3 or more dimers, or closes into a loop.
+ *
+ * The chain leaves in one step, like the piece in attempt_release_fragment:
+ * the contacts between the chain and the rest are broken, the contacts inside
+ * it leave with it, and no mu or conformational term is charged:
+ *   df = (elastic energy after - before) - (contacts broken).
+ * If the remaining structure falls into several pieces, the largest stays and
+ * the others leave with the chain (as in attempt_release_fragment).
+ *
+ * If the chain is the whole structure (a loop or path with nothing else), it
+ * dissolves into separate dimers: all its contacts are broken and the system
+ * is left empty. That is only allowed with allow_trimer_moves, the one other
+ * move that can empty the system (and nucleate from nothing).
+ *
+ * Rejected if a drug is bound to any removed dimer, if it would leave a
+ * vertex with a single dimer, or if less than a triangle would remain.
+ * Removal only, accepted with min(1, exp(-df/T)). */
+int MC::attempt_remove_chain(System &g)
+{
+    std::vector<int> cand; // one halfedge per dimer in no triangle
+    for (vector<HE>::iterator it = g.he.begin(); it != g.he.end(); ++it)
+        if (it->id < it->opid && !in_triangle(g, it->id) && !in_triangle(g, it->opid))
+            cand.push_back(it->id);
+    if (cand.empty())
+        return -1;
+    int d = cand[gsl_rng_uniform_int(rg, cand.size())];
+
+    // dimers at each vertex (halfedges pointing into it)
+    std::map<int, std::vector<int>> into;
+    for (vector<HE>::iterator it = g.he.begin(); it != g.he.end(); ++it)
+        into[it->vout].push_back(it->id);
+
+    std::set<int> F; // halfedges of the chain (both halves of each dimer)
+    int dindex = g.heidtoindex[d];
+    F.insert(d);
+    F.insert(g.he[dindex].opid);
+    // walk out of each end of d: h points into the vertex we are at
+    int starts[2] = {d, g.he[dindex].opid};
+    for (int s = 0; s < 2; s++)
+    {
+        int h = starts[s];
+        for (int guard = 0; guard <= g.Nhe; guard++)
+        {
+            int u = g.he[g.heidtoindex[h]].vout;
+            const std::vector<int> &at = into[u];
+            if (at.size() != 2)
+                break; // end of the chain
+            int other_in = (F.count(at[0]) || F.count(g.he[g.heidtoindex[at[0]]].opid)) ? at[1] : at[0];
+            int other_out = g.he[g.heidtoindex[other_in]].opid; // leaves u
+            if (F.count(other_in))
+                break; // closed loop
+            if (in_triangle(g, other_in) || in_triangle(g, other_out))
+                break; // cannot happen at a vertex with two dimers, but stop if it does
+            F.insert(other_in);
+            F.insert(other_out);
+            h = other_out;
+        }
+    }
+    int nchain = (int)F.size() / 2;
+
+    bool whole = ((int)F.size() == g.Nhe);
+    if (!whole)
+    {
+        // pieces of what remains, by vertex; all but the largest leave too
+        std::map<int, int> piece_of;
+        std::map<int, std::vector<int>> nbr;
+        for (vector<HE>::iterator it = g.he.begin(); it != g.he.end(); ++it)
+            if (!F.count(it->id))
+                nbr[it->vin].push_back(it->vout);
+        int npiece = 0;
+        std::vector<int> nhe;
+        for (auto &kv : nbr)
+        {
+            if (piece_of.count(kv.first))
+                continue;
+            std::vector<int> stack = {kv.first};
+            piece_of[kv.first] = npiece;
+            while (!stack.empty())
+            {
+                int u = stack.back();
+                stack.pop_back();
+                for (int w : nbr[u])
+                    if (!piece_of.count(w))
+                    {
+                        piece_of[w] = npiece;
+                        stack.push_back(w);
+                    }
+            }
+            npiece++;
+        }
+        if (npiece > 1)
+        {
+            nhe.assign(npiece, 0);
+            for (vector<HE>::iterator it = g.he.begin(); it != g.he.end(); ++it)
+                if (!F.count(it->id))
+                    nhe[piece_of[it->vin]]++;
+            int keep = std::max_element(nhe.begin(), nhe.end()) - nhe.begin();
+            for (vector<HE>::iterator it = g.he.begin(); it != g.he.end(); ++it)
+                if (!F.count(it->id) && piece_of[it->vin] != keep)
+                    F.insert(it->id);
+        }
+    }
+    for (int h : F)
+        if (g.he[g.heidtoindex[h]].din != 0)
+            return -1; // no drug bound to a removed dimer
+
+    if (whole)
+    {
+        if (!allow_trimer_moves)
+            return -1;
+        std::vector<int> all(F.begin(), F.end());
+        double e_before = local_elastic_energy(g, all);
+        double gbb = 0; // every contact is broken
+        for (vector<HE>::iterator it = g.he.begin(); it != g.he.end(); ++it)
+            if (it->nextid != -1)
+            {
+                int nindex = g.heidtoindex[it->nextid];
+                gbb += g.find_dg(it->type, g.he[nindex].type, g.he[nindex].din);
+            }
+        double df = -e_before - gbb;
+        if (!(gsl_rng_uniform(rg) < exp(-df / g.T)))
+            return -1;
+        GroupRemoval gr;
+        if (!group_prepare(g, F, gr))
+            return -1;
+        group_commit(g, F, gr);
+        g.update_index();
+        g.update_boundary();
+        g.Nboundary = 1; // empty system, as left by attempt_remove_trimer_dimer
+        g.Nboundarylast = 0;
+        chaindimers += nchain;
+        std::cout << "chain removal: whole structure (" << nchain << " dimers) dissolved" << std::endl;
+        return 1;
+    }
+
+    if (g.Nhe - (int)F.size() < 6 || (g.Nhe - (int)F.size() == 6 && !only_triangle_left(g, F)))
+        return -1; // keep at least a triangle (see only_triangle_left)
+    if (creates_dangling_dimer(g, F, std::set<int>(), -1))
+        return -1; // never leave a vertex with a single dimer
+
+    GroupRemoval gr;
+    if (!group_prepare(g, F, gr))
+        return -1;
+    std::vector<int> all = gr.ring;
+    all.insert(all.end(), F.begin(), F.end());
+    double e_before = local_elastic_energy(g, all);
+    group_break_contacts(g, gr, true); // the chain is excluded from the after-sum
+    double e_after = local_elastic_energy(g, gr.ring);
+
+    double df = (e_after - e_before) - gr.gbb;
+    if (!(gsl_rng_uniform(rg) < exp(-df / g.T)))
+    {
+        group_break_contacts(g, gr, false);
+        return -1;
+    }
+    group_commit(g, F, gr);
+    chaindimers += (int)F.size() / 2;
     return 1;
 }
 

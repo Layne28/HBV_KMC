@@ -67,6 +67,38 @@ void LabBench::run(int nstps, std::string subdir, int config_freq, int therm_fre
 
     ofile = fopen((obs.output_dir + "/" + subdir + "/energy.dat").c_str(), "a");
     anglefile = fopen((obs.output_dir + "/" + subdir + "/angle_bonds.dat").c_str(), "a");
+    // apo/holo switch statistics (MC::dump_switch_stats), one line per thermo output
+    std::string switchpath = obs.output_dir + "/" + subdir + "/apoholo_switch.dat";
+    FILE *switchfile = fopen(switchpath.c_str(), "r");
+    bool switch_header = (switchfile == NULL);
+    if (switchfile != NULL)
+        fclose(switchfile);
+    switchfile = fopen(switchpath.c_str(), "a");
+    // energy terms of each accepted interior / merge / fragment removal (MC::log_removal)
+    if (solver.log_removals)
+    {
+        solver.removal_log = fopen((obs.output_dir + "/" + subdir + "/removals.dat").c_str(), "a");
+        fprintf(solver.removal_log, "sweep,move,dimers,holo,dE_stretch,dE_angle,dE_dihedral,contacts,conf,mu,df,dimers_left\n");
+    }
+    // count only this run's attempts (not the equilibration before it)
+    for (int c = 0; c < 2; c++)
+        for (int d = 0; d < 2; d++)
+            for (int n = 0; n < 5; n++)
+                for (int k = 0; k < 5; k++)
+                    solver.switch_attempts[c][d][n][k] = solver.switch_accepts[c][d][n][k] = 0;
+    if (switch_header)
+    {
+        // columns: <attempts|accepts>_<AB|CD>_<toholo|toapo>_n<contact partners>_k<holo partners>
+        fprintf(switchfile, "sweep,NAB,NAB_holo,NCD,NCD_holo");
+        const char *which[2] = {"attempts", "accepts"}, *cls[2] = {"AB", "CD"}, *dir[2] = {"toholo", "toapo"};
+        for (int w = 0; w < 2; w++)
+            for (int c = 0; c < 2; c++)
+                for (int d = 0; d < 2; d++)
+                    for (int n = 0; n < 5; n++)
+                        for (int k = 0; k <= n; k++)
+                            fprintf(switchfile, ",%s_%s_%s_n%d_k%d", which[w], cls[c], dir[d], n, k);
+        fprintf(switchfile, "\n");
+    }
 
     for (int i=0; i<nstps; i++) {
         //Record data
@@ -87,6 +119,7 @@ void LabBench::run(int nstps, std::string subdir, int config_freq, int therm_fre
             seconds = difftime(timer2, timer1);
 
             dump_analysis(sys, ofile, i, seed, seconds);
+            solver.dump_switch_stats(sys, switchfile, i);
             //dump_angle_bonds(sys, anglefile, i, seed, seconds);
             if(solver.do_vertex_only == 0) {
                 dump_angle_bonds(sys, anglefile, i, seed, seconds);
@@ -145,6 +178,7 @@ void LabBench::run(int nstps, std::string subdir, int config_freq, int therm_fre
             cout << "#########  INTERIOR DIMER REMOVED " << solver.interiorremoved << " ADDED " << solver.interioradded << " ##############" << endl;
             cout << "#########  HOLE MERGE DIMER REMOVED " << solver.holemerged << " ##############" << endl;
             cout << "#########  FRAGMENTS RELEASED " << solver.fragmentreleased << " (" << solver.fragmentdimers << " dimers) ##############" << endl;
+            cout << "#########  CHAINS REMOVED " << solver.chainremoved << " (" << solver.chaindimers << " dimers) ##############" << endl;
             cout << "#########  VERTEX SPLITS " << solver.vertexsplit << " ##############" << endl;
             cout << "#########  WEDGE FUSION " << wedgefusion << " ##############" << endl;
             cout << "#########  WEDGE FISSION " << wedgefission << " ##############" << endl;
@@ -326,6 +360,7 @@ void LabBench::run(int nstps, std::string subdir, int config_freq, int therm_fre
 
         /***************************** */
         //Advance dynamics
+        solver.log_sweep = i;
         solver.sweep(sys);
         /***************************** */
     }
@@ -372,6 +407,7 @@ void LabBench::run(int nstps, std::string subdir, int config_freq, int therm_fre
     cout << "#########  INTERIOR DIMER REMOVED " << solver.interiorremoved << " ADDED " << solver.interioradded << " ##############" << endl;
     cout << "#########  HOLE MERGE DIMER REMOVED " << solver.holemerged << " ##############" << endl;
     cout << "#########  FRAGMENTS RELEASED " << solver.fragmentreleased << " (" << solver.fragmentdimers << " dimers) ##############" << endl;
+    cout << "#########  CHAINS REMOVED " << solver.chainremoved << " (" << solver.chaindimers << " dimers) ##############" << endl;
     cout << "#########  VERTEX SPLITS " << solver.vertexsplit << " ##############" << endl;
     cout << "#########  WEDGE FUSION " << wedgefusion << " ##############" << endl;
     cout << "#########  WEDGE FISSION " << wedgefission << " ##############" << endl;
@@ -393,6 +429,12 @@ void LabBench::run(int nstps, std::string subdir, int config_freq, int therm_fre
     dump_analysis(sys, finalfile, nstps, seed, seconds);
 
     fclose(ofile);
+    fclose(switchfile);
+    if (solver.removal_log)
+    {
+        fclose(solver.removal_log);
+        solver.removal_log = nullptr;
+    }
     fclose(finalfile);
 }
 
